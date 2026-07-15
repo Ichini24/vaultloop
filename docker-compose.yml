@@ -1,0 +1,100 @@
+services:
+  ollama:
+    image: ollama/ollama:latest
+    container_name: tos-ollama
+    volumes:
+      - ollama_data:/root/.ollama
+    ports:
+      - "11434:11434"
+    environment:
+      # Keep only one model resident at a time so Gemma + embeddings fit in 12GB VRAM.
+      - OLLAMA_MAX_LOADED_MODELS=2
+      - OLLAMA_KEEP_ALIVE=10m
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    restart: unless-stopped
+
+  chromadb:
+    image: chromadb/chroma:latest
+    container_name: tos-chromadb
+    volumes:
+      - chroma_data:/data
+    ports:
+      - "8001:8000"
+    restart: unless-stopped
+
+  audio-processor:
+    build: ./audio_processor
+    container_name: tos-whisper
+    environment:
+      - WHISPER_MODEL=${WHISPER_MODEL:-small}
+      - WHISPER_DEVICE=${WHISPER_DEVICE:-cpu}
+      - WHISPER_COMPUTE=${WHISPER_COMPUTE:-int8}
+    volumes:
+      - whisper_models:/models
+    restart: unless-stopped
+
+  code-engine:
+    build: ./code_engine
+    container_name: tos-code-engine
+    environment:
+      - PROJECTS_ROOT=/projects
+      - CACHE_DIR=/data/cache
+    volumes:
+      - ${PROJECTS_DIR}:/projects
+      - code_engine_data:/data
+    restart: unless-stopped
+
+  orchestrator:
+    build: ./orchestrator
+    container_name: tos-orchestrator
+    depends_on:
+      - ollama
+      - chromadb
+      - code-engine
+      - audio-processor
+    environment:
+      - CONFIG_PATH=/config/config.yaml
+      - VAULT_ROOT=/vault
+      - DATA_DIR=/data
+      - OLLAMA_URL=http://ollama:11434
+      - CHROMA_HOST=chromadb
+      - CHROMA_PORT=8000
+      - CODE_ENGINE_URL=http://code-engine:8000
+      - WHISPER_URL=http://audio-processor:8000
+      - WATCH_VAULT=${WATCH_VAULT:-1}
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+      - API_TOKEN=${API_TOKEN:-}
+    volumes:
+      - ./config:/config:ro
+      - ${VAULT_DIR}:/vault
+      - ${PROJECTS_DIR}:/projects
+      - orchestrator_data:/data
+    ports:
+      - "8080:8000"
+    restart: unless-stopped
+
+  ui:
+    build: ./ui
+    container_name: tos-ui
+    depends_on:
+      - orchestrator
+    environment:
+      - ORCHESTRATOR_URL=http://orchestrator:8000
+      - ORCHESTRATOR_TOKEN=${API_TOKEN:-}
+    ports:
+      - "8501:8501"
+    restart: unless-stopped
+
+volumes:
+  ollama_data:
+  chroma_data:
+  whisper_models:
+  code_engine_data:
+  orchestrator_data:

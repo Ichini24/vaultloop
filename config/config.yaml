@@ -1,0 +1,54 @@
+# ---------------------------------------------------------------------------
+# Model registry: aliases that stages can be routed to.
+#   provider: ollama | anthropic | gemini
+# ---------------------------------------------------------------------------
+models:
+  local_gemma:
+    provider: ollama
+    model: "gemma4:e2b-it-bf16"
+  claude:
+    provider: anthropic
+    # model: "claude-sonnet-5"
+    model: "claude-fable-5"
+  gemini:
+    provider: gemini
+    model: "gemini-2.5-pro"
+
+# ---------------------------------------------------------------------------
+# Stage -> model alias routing. Every stage below must map to a key of
+# `models`. Change freely; the orchestrator reads this at startup.
+# ---------------------------------------------------------------------------
+routing:
+  task_generation: local_gemma   # meeting transcript -> high-level tasks
+  task_planning: local_gemma     # tasks -> micro-tasks, repo-map symbol selection
+  code_generation: claude        # micro-task + context -> code
+  test_fixing: claude            # failing test output -> fixed code
+  knowledge_sync: local_gemma    # implementation record written to Obsidian
+  chat: local_gemma              # the "ask the agent about a project" chat
+  project_onboarding: claude     # existing codebase -> Obsidian codebase-map notes
+
+# ---------------------------------------------------------------------------
+# Embeddings (runs on CPU/iGPU-friendly model inside Ollama)
+# ---------------------------------------------------------------------------
+embedding:
+  provider: ollama
+  model: "nomic-embed-text"
+
+pipeline:
+  max_test_retries: 3     # execute -> test loop retries before giving up on a micro-task
+  top_k_notes: 5          # Obsidian chunks retrieved per micro-task
+  max_code_symbols: 8     # symbols pulled from the repo map per micro-task
+  max_onboarding_notes: 12  # codebase-map notes generated when onboarding a project
+
+# ---------------------------------------------------------------------------
+# Project registry. vault_subdir is relative to VAULT_DIR; code_path is the
+# path *inside the containers* (i.e. /projects/<repo-dir>).
+# ---------------------------------------------------------------------------
+projects:
+  - id: example_project
+    name: "Example Project"
+    description: "Replace me: short description used in prompts."
+    vault_subdir: "ExampleProject"
+    code_path: "/projects/example_project"
+    languages: ["python"]
+    test_command: "pytest -x -q"

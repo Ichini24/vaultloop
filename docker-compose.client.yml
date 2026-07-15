@@ -1,0 +1,19 @@
+# Client-side compose: just the web UI, pointed at a remote host that runs the
+# full stack (docker-compose.yml). Alternative to opening http://<host>:8501.
+#
+#   ORCHESTRATOR_URL=http://gpu-box:8080 API_TOKEN=... \
+#     docker compose -f docker-compose.client.yml up -d
+#
+# File sync (code/vault push+pull) is done with scripts/topt, not the UI —
+# a browser can't read your local folders. See docs/remote-hosting.md.
+
+services:
+  ui:
+    build: ./ui
+    container_name: tos-ui-client
+    environment:
+      - ORCHESTRATOR_URL=${ORCHESTRATOR_URL:?set to the host orchestrator, e.g. http://gpu-box:8080}
+      - ORCHESTRATOR_TOKEN=${API_TOKEN:-}
+    ports:
+      - "8501:8501"
+    restart: unless-stopped

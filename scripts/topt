@@ -1,0 +1,293 @@
+#!/usr/bin/env python3
+"""topt — Task Optimizer client CLI for remote (client<->host) setups.
+
+The host runs the full docker-compose stack; this script talks to its
+orchestrator API from a client machine that keeps the source of truth (code
+repo + Obsidian vault) locally. Requires: python3 + `pip install requests`.
+
+Connection (flags override env):
+  TOPT_URL     orchestrator URL, e.g. http://gpu-box:8080   (--url)
+  TOPT_TOKEN   API token if the host sets API_TOKEN         (--token)
+
+Sync:
+  topt push code  <project> <local_repo_dir>   [--delete]
+  topt pull code  <project> <local_repo_dir>   [--delete]
+  topt push vault <project> <local_vault_subdir> [--delete]
+  topt pull vault <project> <local_vault_subdir> [--full]
+    pull vault defaults to Agent Records only, so it never overwrites notes
+    you authored locally; --full replicates the host's whole project folder.
+
+Everything else the UI can do:
+  topt projects
+  topt index   <project>
+  topt onboard <project>
+  topt repo-map <project>
+  topt run     <project> --prompt "..." | --transcript FILE | --audio FILE [--bootstrap]
+  topt runs
+  topt status  <run_id> [--watch]
+  topt approve <run_id> [--tasks FILE.json]   (default: approve as generated)
+  topt chat    <project> "question"
+"""
+
+from __future__ import annotations
+
+import argparse
+import gzip
+import io
+import json
+import os
+import sys
+import tarfile
+import tempfile
+import time
+from pathlib import Path, PurePosixPath
+
+import requests
+
+EXCLUDES = {
+    ".git", ".hg", ".svn", "__pycache__", "node_modules", ".venv", "venv",
+    ".mypy_cache", ".pytest_cache", ".ruff_cache", ".tox", ".idea", ".vscode",
+    ".obsidian", ".trash",
+}
+
+
+class Client:
+    def __init__(self, url: str, token: str):
+        self.url = url.rstrip("/")
+        self.headers = {"Authorization": f"Bearer {token}"} if token else {}
+
+    def call(self, method: str, path: str, timeout: int = 600, **kwargs):
+        resp = requests.request(
+            method, f"{self.url}{path}", headers=self.headers, timeout=timeout, **kwargs
+        )
+        if resp.status_code >= 400:
+            try:
+                detail = resp.json().get("detail", resp.text)
+            except ValueError:
+                detail = resp.text
+            sys.exit(f"error {resp.status_code}: {detail}")
+        return resp
+
+
+# ---------------------------------------------------------------------------
+# tar helpers (same safety rules as the server side)
+# ---------------------------------------------------------------------------
+
+def _excluded(rel: PurePosixPath) -> bool:
+    return any(part in EXCLUDES for part in rel.parts)
+
+
+def pack_dir(root: Path) -> bytes:
+    root = root.resolve()
+    if not root.is_dir():
+        sys.exit(f"not a directory: {root}")
+    buf = io.BytesIO()
+    count = 0
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        for path in sorted(root.rglob("*")):
+            if not path.is_file() or path.is_symlink():
+                continue
+            rel = PurePosixPath(path.relative_to(root).as_posix())
+            if _excluded(rel):
+                continue
+            tar.add(path, arcname=str(rel), recursive=False)
+            count += 1
+    print(f"packed {count} files from {root}")
+    return buf.getvalue()
+
+
+def extract_to(root: Path, data: bytes, delete: bool = False) -> None:
+    root.mkdir(parents=True, exist_ok=True)
+    root = root.resolve()
+    written: set[PurePosixPath] = set()
+    with tarfile.open(fileobj=io.BytesIO(gzip.decompress(data)), mode="r:") as tar:
+        for info in tar.getmembers():
+            rel = PurePosixPath(info.name)
+            if rel.is_absolute() or ".." in rel.parts or not rel.parts:
+                sys.exit(f"unsafe path in archive: {info.name!r}")
+            if info.isdir() or _excluded(rel):
+                continue
+            if not info.isreg():
+                sys.exit(f"unsupported member type in archive: {info.name!r}")
+            target = (root / str(rel)).resolve()
+            if not str(target).startswith(str(root) + os.sep):
+                sys.exit(f"unsafe path in archive: {info.name!r}")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(dir=target.parent, suffix=".tmp")
+            with os.fdopen(fd, "wb") as fh:
+                src = tar.extractfile(info)
+                fh.write(src.read() if src else b"")
+            os.replace(tmp, target)
+            written.add(rel)
+    deleted = 0
+    if delete:
+        for path in sorted(root.rglob("*"), reverse=True):
+            rel = PurePosixPath(path.relative_to(root).as_posix())
+            if _excluded(rel):
+                continue
+            if path.is_file() and rel not in written:
+                path.unlink()
+                deleted += 1
+            elif path.is_dir() and not any(path.iterdir()):
+                path.rmdir()
+    print(f"wrote {len(written)} files to {root}" + (f", deleted {deleted}" if delete else ""))
+
+
+# ---------------------------------------------------------------------------
+# commands
+# ---------------------------------------------------------------------------
+
+def cmd_sync(client: Client, args) -> None:
+    kind = args.what  # code | vault
+    local = Path(args.local_dir)
+    if args.direction == "push":
+        data = pack_dir(local)
+        out = client.call(
+            "PUT",
+            f"/projects/{args.project}/sync/{kind}",
+            params={"delete": str(args.delete).lower()},
+            data=data,
+            timeout=1800,
+        ).json()
+        print(json.dumps(out, indent=2))
+    else:
+        params = {}
+        if kind == "vault" and not args.full:
+            params["records_only"] = "true"
+        resp = client.call(
+            "GET", f"/projects/{args.project}/sync/{kind}", params=params, timeout=1800
+        )
+        extract_to(local, resp.content, delete=args.delete)
+
+
+def cmd_run(client: Client, args) -> None:
+    if args.audio:
+        path = Path(args.audio)
+        out = client.call(
+            "POST", "/runs/audio",
+            data={"project_id": args.project},
+            files={"file": (path.name, path.read_bytes())},
+            timeout=1800,
+        ).json()
+    else:
+        body = {"project_id": args.project, "bootstrap": args.bootstrap}
+        if args.prompt:
+            body["prompt"] = args.prompt
+        else:
+            body["transcript"] = Path(args.transcript).read_text(encoding="utf-8")
+        out = client.call("POST", "/runs", json=body).json()
+    print(json.dumps(out, indent=2))
+    print(f"track it:  topt status {out['run_id']} --watch")
+
+
+def cmd_status(client: Client, args) -> None:
+    while True:
+        out = client.call("GET", f"/runs/{args.run_id}").json()
+        if not args.watch:
+            print(json.dumps(out, indent=2))
+            return
+        state = out.get("state") or {}
+        done, micro = len(state.get("completed", [])), len(state.get("micro_tasks", []))
+        print(f"{out['status']}  ({done}/{micro} micro-tasks)")
+        if out["status"] == "awaiting_approval":
+            print("tasks await approval:")
+            print(json.dumps(state.get("tasks", []), indent=2))
+            print(f"approve with:  topt approve {args.run_id}")
+            return
+        if out["status"] not in ("running",):
+            print(json.dumps(out, indent=2))
+            return
+        time.sleep(5)
+
+
+def cmd_approve(client: Client, args) -> None:
+    if args.tasks:
+        tasks = json.loads(Path(args.tasks).read_text(encoding="utf-8"))
+    else:
+        detail = client.call("GET", f"/runs/{args.run_id}").json()
+        tasks = (detail.get("state") or {}).get("tasks", [])
+        print("approving as generated:")
+        print(json.dumps(tasks, indent=2))
+    out = client.call(
+        "POST", f"/runs/{args.run_id}/approve",
+        json={"tasks": [{"title": t.get("title", ""), "description": t.get("description", "")}
+                        for t in tasks if t.get("title")]},
+    ).json()
+    print(json.dumps(out, indent=2))
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(prog="topt", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--url", default=os.getenv("TOPT_URL", "http://localhost:8080"))
+    ap.add_argument("--token", default=os.getenv("TOPT_TOKEN", ""))
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("projects")
+    for name in ("index", "onboard", "repo-map"):
+        sub.add_parser(name).add_argument("project")
+
+    for direction in ("push", "pull"):
+        p = sub.add_parser(direction)
+        p.add_argument("what", choices=["code", "vault"])
+        p.add_argument("project")
+        p.add_argument("local_dir")
+        p.add_argument("--delete", action="store_true",
+                       help="mirror: remove destination files missing from the source")
+        if direction == "pull":
+            p.add_argument("--full", action="store_true",
+                           help="vault only: pull everything, not just Agent Records")
+        p.set_defaults(direction=direction, full=False)
+
+    p = sub.add_parser("run")
+    p.add_argument("project")
+    g = p.add_mutually_exclusive_group(required=True)
+    g.add_argument("--prompt")
+    g.add_argument("--transcript", help="path to a transcript text file")
+    g.add_argument("--audio", help="path to a recording")
+    p.add_argument("--bootstrap", action="store_true")
+
+    sub.add_parser("runs")
+    p = sub.add_parser("status")
+    p.add_argument("run_id")
+    p.add_argument("--watch", action="store_true")
+    p = sub.add_parser("approve")
+    p.add_argument("run_id")
+    p.add_argument("--tasks", help="JSON file with the edited task list")
+    p = sub.add_parser("chat")
+    p.add_argument("project")
+    p.add_argument("question")
+
+    args = ap.parse_args()
+    client = Client(args.url, args.token)
+
+    if args.cmd == "projects":
+        print(json.dumps(client.call("GET", "/projects").json(), indent=2))
+    elif args.cmd == "index":
+        print(json.dumps(client.call("POST", f"/projects/{args.project}/index",
+                                     timeout=1800).json(), indent=2))
+    elif args.cmd == "onboard":
+        print(json.dumps(client.call("POST", f"/projects/{args.project}/onboard",
+                                     timeout=3600).json(), indent=2))
+    elif args.cmd == "repo-map":
+        print(client.call("GET", f"/projects/{args.project}/repo-map").json()["repo_map"])
+    elif args.cmd in ("push", "pull"):
+        cmd_sync(client, args)
+    elif args.cmd == "run":
+        cmd_run(client, args)
+    elif args.cmd == "runs":
+        print(json.dumps(client.call("GET", "/runs").json(), indent=2))
+    elif args.cmd == "status":
+        cmd_status(client, args)
+    elif args.cmd == "approve":
+        cmd_approve(client, args)
+    elif args.cmd == "chat":
+        out = client.call("POST", "/chat",
+                          json={"project_id": args.project, "question": args.question}).json()
+        print(out["answer"])
+        if out.get("sources"):
+            print("\nsources: " + ", ".join(s for s in out["sources"] if s))
+
+
+if __name__ == "__main__":
+    main()
